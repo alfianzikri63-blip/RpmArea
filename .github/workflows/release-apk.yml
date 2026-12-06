@@ -6,7 +6,6 @@ on:
     branches: [main]
     paths:
       - 'RPM*.zip'
-      - '.github/workflows/release-apk.yml'
 
 permissions:
   contents: write
@@ -141,6 +140,31 @@ jobs:
           "$SDK/zipalign" -c -p 4 "dist/RPM-Area-v${VERSION}-release.apk"
           rm -f dist/*.idsig
           (cd dist && sha256sum *.apk > SHA256SUMS.txt)
+      - name: Generate public update manifest
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+          VERSION_CODE: ${{ steps.version.outputs.code }}
+          TAG: ${{ steps.version.outputs.tag }}
+        run: |
+          python3 - <<'PYMANIFEST'
+          import os, json, hashlib
+          from pathlib import Path
+          version = os.environ['VERSION']
+          tag = os.environ['TAG']
+          apk = Path('dist') / f'RPM-Area-v{version}-release.apk'
+          changes = Path('source/CHANGELOG_UPDATE.txt')
+          lines = [s.strip() for s in changes.read_text(encoding='utf-8').splitlines() if s.strip()] if changes.is_file() else ['Pembaruan aplikasi RPM Area.']
+          data = {
+              'packageId': 'com.rpmarea.monitor',
+              'latestVersionName': version,
+              'latestVersionCode': int(os.environ['VERSION_CODE']),
+              'apkUrl': f"https://github.com/{os.environ['GITHUB_REPOSITORY']}/releases/download/{tag}/{apk.name}",
+              'sha256': hashlib.sha256(apk.read_bytes()).hexdigest(),
+              'changelog': lines[:12],
+              'forceUpdate': False,
+          }
+          Path('dist/rpm-update.json').write_text(json.dumps(data, ensure_ascii=False, indent=2)+'\n', encoding='utf-8')
+          PYMANIFEST
       - name: Upload build artifact
         uses: actions/upload-artifact@v4
         with:
@@ -156,4 +180,4 @@ jobs:
           VERSION_CODE: ${{ steps.version.outputs.code }}
           SOURCE_ZIP: ${{ steps.source.outputs.zip }}
         run: |
-          gh release create "$TAG" dist/*.apk dist/SHA256SUMS.txt --target "$GITHUB_SHA" --title "RPM Area $VERSION" --notes "Signed Android release APK. Version code: $VERSION_CODE. Package: com.rpmarea.monitor. Source: $SOURCE_ZIP."
+          gh release create "$TAG" dist/*.apk dist/SHA256SUMS.txt dist/rpm-update.json --latest --target "$GITHUB_SHA" --title "RPM Area $VERSION" --notes "Signed Android release APK. Version code: $VERSION_CODE. Package: com.rpmarea.monitor. Source: $SOURCE_ZIP."
