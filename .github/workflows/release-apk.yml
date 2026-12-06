@@ -2,11 +2,6 @@ name: RPM Area - Signed Release APK
 
 on:
   workflow_dispatch:
-    inputs:
-      source_zip:
-        description: 'Nama ZIP di root (kosong = versi dengan kode tertinggi)'
-        required: false
-        type: string
   push:
     branches: [main]
     paths:
@@ -31,9 +26,6 @@ jobs:
           fetch-depth: 0
       - name: Select and extract source ZIP
         id: source
-        env:
-          REQUESTED_ZIP: ${{ inputs.source_zip }}
-          BEFORE_SHA: ${{ github.event.before }}
         run: |
           python3 - <<'PY'
           import os, re, subprocess, zipfile, shutil
@@ -42,20 +34,6 @@ jobs:
           def candidate(p):
               return p.is_file() and re.fullmatch(r'RPM[0-9]+\.zip', p.name)
           files = [p for p in root.iterdir() if candidate(p)]
-          requested = os.environ.get('REQUESTED_ZIP', '').strip()
-          if requested:
-              if not re.fullmatch(r'RPM[0-9]+\.zip', requested) or not candidate(root / requested):
-                  raise SystemExit('Invalid or missing source ZIP: ' + requested)
-              files = [root / requested]
-          elif os.environ['GITHUB_EVENT_NAME'] == 'push':
-              before = os.environ.get('BEFORE_SHA', '')
-              if re.fullmatch(r'[0-9a-f]{40}', before) and before != '0'*40:
-                  result = subprocess.run(['git','diff','--name-only','--diff-filter=AM',before,os.environ['GITHUB_SHA']], capture_output=True, text=True)
-                  if result.returncode == 0:
-                      changed = set(result.stdout.splitlines())
-                      selected = [p for p in files if p.name in changed]
-                      if selected:
-                          files = selected
           if not files:
               raise SystemExit('Upload RPM441.zip or another RPM<number>.zip to repository root.')
           def version_code(p):
@@ -115,8 +93,22 @@ jobs:
         with:
           distribution: temurin
           java-version: '17'
-      - name: Install Android SDK packages
-        run: sdkmanager --install 'platforms;android-35' 'build-tools;35.0.0'
+      - name: Setup Android SDK and required packages
+        uses: android-actions/setup-android@v3
+        with:
+          packages: 'platform-tools platforms;android-35 build-tools;35.0.0'
+          accept-android-sdk-licenses: 'true'
+      - name: Verify Android SDK
+        shell: bash
+        run: |
+          set -euo pipefail
+          sdkmanager --version
+          SDK="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}"
+          test -n "$SDK"
+          test -f "$SDK/platforms/android-35/android.jar"
+          test -x "$SDK/build-tools/35.0.0/apksigner"
+          test -x "$SDK/build-tools/35.0.0/zipalign"
+          printf 'Android SDK ready: %s\n' "$SDK"
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@v4
         with:
