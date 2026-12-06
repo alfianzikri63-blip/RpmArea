@@ -1,11 +1,14 @@
 name: RPM Area - Signed Release APK
 
 on:
+  name: RPM Area - Signed Release APK
+
+on:
   workflow_dispatch:
   push:
     branches: [main]
     paths:
-      - 'RPM*.zip'
+      - 'RPM[0-9]+.zip'
 
 permissions:
   contents: write
@@ -78,26 +81,37 @@ jobs:
           with open(os.environ['GITHUB_OUTPUT'], 'a') as f:
               f.write(f'version={version}\ncode={code}\ntag={tag}\n')
           PY
-      - name: Prevent overwriting an existing release
+      - name: Check whether APK release already exists
+        id: release_check
+        shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ steps.version.outputs.tag }}
         run: |
-          if gh release view "$TAG" >/dev/null 2>&1; then
-            echo 'Release already exists. Increase versionName and versionCode for the next release.'
+          set -euo pipefail
+          if response=$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$TAG" 2>&1); then
+            echo "Release $TAG already exists; skipping APK build without overwriting it."
+            echo 'build=false' >> "$GITHUB_OUTPUT"
+          elif [[ "$response" == *"HTTP 404"* ]]; then
+            echo 'build=true' >> "$GITHUB_OUTPUT"
+          else
+            echo "$response" >&2
             exit 1
           fi
       - name: Configure Java 17
+        if: steps.release_check.outputs.build == 'true'
         uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: '17'
       - name: Setup Android SDK and required packages
+        if: steps.release_check.outputs.build == 'true'
         uses: android-actions/setup-android@v3
         with:
           packages: 'platform-tools platforms;android-35 build-tools;35.0.0'
           accept-android-sdk-licenses: 'true'
       - name: Verify Android SDK
+        if: steps.release_check.outputs.build == 'true'
         shell: bash
         run: |
           set -euo pipefail
@@ -109,13 +123,16 @@ jobs:
           test -x "$SDK/build-tools/35.0.0/zipalign"
           printf 'Android SDK ready: %s\n' "$SDK"
       - name: Setup Gradle
+        if: steps.release_check.outputs.build == 'true'
         uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: '8.9'
       - name: Build unsigned release APK
+        if: steps.release_check.outputs.build == 'true'
         working-directory: source
         run: gradle --no-daemon :app:assembleRelease
       - name: Sign and verify APK
+        if: steps.release_check.outputs.build == 'true'
         shell: bash
         env:
           RPM_KEYSTORE_BASE64: ${{ secrets.RPM_KEYSTORE_BASE64 }}
@@ -141,6 +158,7 @@ jobs:
           rm -f dist/*.idsig
           (cd dist && sha256sum *.apk > SHA256SUMS.txt)
       - name: Generate public update manifest
+        if: steps.release_check.outputs.build == 'true'
         env:
           VERSION: ${{ steps.version.outputs.version }}
           VERSION_CODE: ${{ steps.version.outputs.code }}
@@ -166,6 +184,7 @@ jobs:
           Path('dist/rpm-update.json').write_text(json.dumps(data, ensure_ascii=False, indent=2)+'\n', encoding='utf-8')
           PYMANIFEST
       - name: Upload build artifact
+        if: steps.release_check.outputs.build == 'true'
         uses: actions/upload-artifact@v4
         with:
           name: RPM-Area-v${{ steps.version.outputs.version }}-release
@@ -173,6 +192,7 @@ jobs:
           if-no-files-found: error
           retention-days: 14
       - name: Publish GitHub Release
+        if: steps.release_check.outputs.build == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ steps.version.outputs.tag }}
