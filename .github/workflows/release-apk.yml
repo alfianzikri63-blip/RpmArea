@@ -1,0 +1,167 @@
+name: RPM Area - Signed Release APK
+
+on:
+  workflow_dispatch:
+    inputs:
+      source_zip:
+        description: 'Nama ZIP di root (kosong = versi dengan kode tertinggi)'
+        required: false
+        type: string
+  push:
+    branches: [main]
+    paths:
+      - 'RPM*.zip'
+      - '.github/workflows/release-apk.yml'
+
+permissions:
+  contents: write
+
+concurrency:
+  group: rpm-area-release
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Select and extract source ZIP
+        id: source
+        env:
+          REQUESTED_ZIP: ${{ inputs.source_zip }}
+          BEFORE_SHA: ${{ github.event.before }}
+        run: |
+          python3 - <<'PY'
+          import os, re, subprocess, zipfile, shutil
+          from pathlib import Path, PurePosixPath
+          root = Path.cwd()
+          def candidate(p):
+              return p.is_file() and re.fullmatch(r'RPM[0-9]+\.zip', p.name)
+          files = [p for p in root.iterdir() if candidate(p)]
+          requested = os.environ.get('REQUESTED_ZIP', '').strip()
+          if requested:
+              if not re.fullmatch(r'RPM[0-9]+\.zip', requested) or not candidate(root / requested):
+                  raise SystemExit('Invalid or missing source ZIP: ' + requested)
+              files = [root / requested]
+          elif os.environ['GITHUB_EVENT_NAME'] == 'push':
+              before = os.environ.get('BEFORE_SHA', '')
+              if re.fullmatch(r'[0-9a-f]{40}', before) and before != '0'*40:
+                  result = subprocess.run(['git','diff','--name-only','--diff-filter=AM',before,os.environ['GITHUB_SHA']], capture_output=True, text=True)
+                  if result.returncode == 0:
+                      changed = set(result.stdout.splitlines())
+                      selected = [p for p in files if p.name in changed]
+                      if selected:
+                          files = selected
+          if not files:
+              raise SystemExit('Upload RPM441.zip or another RPM<number>.zip to repository root.')
+          def version_code(p):
+              with zipfile.ZipFile(p) as z:
+                  matches = [n for n in z.namelist() if n == 'app/build.gradle' or n.endswith('/app/build.gradle')]
+                  if len(matches) != 1:
+                      raise SystemExit('Invalid project structure: ' + p.name)
+                  data = z.read(matches[0]).decode('utf-8')
+                  return int(re.search(r'\bversionCode\s+(\d+)', data).group(1))
+          chosen = max(files, key=lambda p: (version_code(p), p.name))
+          target = root / '_rpm_extract'
+          target.mkdir()
+          with zipfile.ZipFile(chosen) as z:
+              for item in z.infolist():
+                  path = PurePosixPath(item.filename)
+                  if path.is_absolute() or '..' in path.parts or '\\' in item.filename or (item.external_attr >> 16) & 0o170000 == 0o120000:
+                      raise SystemExit('Unsafe ZIP entry: ' + item.filename)
+              z.extractall(target)
+          projects = [p.parent for p in target.rglob('settings.gradle') if (p.parent / 'app/build.gradle').is_file() and (p.parent / 'build.gradle').is_file()]
+          if len(projects) != 1:
+              raise SystemExit('Expected exactly one Android Gradle project.')
+          shutil.move(str(projects[0]), str(root / 'source'))
+          print('Selected ' + chosen.name)
+          with open(os.environ['GITHUB_OUTPUT'], 'a') as f:
+              f.write('zip=' + chosen.name + '\n')
+          PY
+      - name: Read app version
+        id: version
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import os, re
+          from pathlib import Path
+          s = Path('source/app/build.gradle').read_text()
+          version = re.search(r"\bversionName\s+['\"]([0-9]+(?:\.[0-9]+)+)['\"]", s).group(1)
+          code = re.search(r'\bversionCode\s+(\d+)', s).group(1)
+          if not re.search(r"\bapplicationId\s+['\"]com\.rpmarea\.monitor['\"]", s):
+              raise SystemExit('Unexpected package ID')
+          tag = 'v' + version
+          ref = os.environ['GITHUB_REF']
+          if ref != 'refs/heads/main' and ref != 'refs/tags/' + tag:
+              raise SystemExit('Run from main or push the exact version tag: ' + tag)
+          with open(os.environ['GITHUB_OUTPUT'], 'a') as f:
+              f.write(f'version={version}\ncode={code}\ntag={tag}\n')
+          PY
+      - name: Prevent overwriting an existing release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.version.outputs.tag }}
+        run: |
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo 'Release already exists. Increase versionName and versionCode for the next release.'
+            exit 1
+          fi
+      - name: Configure Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Install Android SDK packages
+        run: sdkmanager --install 'platforms;android-35' 'build-tools;35.0.0'
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+      - name: Build unsigned release APK
+        working-directory: source
+        run: gradle --no-daemon :app:assembleRelease
+      - name: Sign and verify APK
+        shell: bash
+        env:
+          RPM_KEYSTORE_BASE64: ${{ secrets.RPM_KEYSTORE_BASE64 }}
+          RPM_KEYSTORE_PASSWORD: ${{ secrets.RPM_KEYSTORE_PASSWORD }}
+          RPM_KEY_ALIAS: ${{ secrets.RPM_KEY_ALIAS }}
+          RPM_KEY_PASSWORD: ${{ secrets.RPM_KEY_PASSWORD }}
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          set -euo pipefail
+          for var in RPM_KEYSTORE_BASE64 RPM_KEYSTORE_PASSWORD RPM_KEY_ALIAS RPM_KEY_PASSWORD; do
+            if [[ -z "${!var}" ]]; then echo "Missing repository secret: $var"; exit 1; fi
+          done
+          umask 077
+          KEYSTORE="$RUNNER_TEMP/rpm-signing.keystore"
+          trap 'rm -f "$KEYSTORE" "$RUNNER_TEMP/rpm-aligned.apk"' EXIT
+          printf '%s' "$RPM_KEYSTORE_BASE64" | base64 --decode > "$KEYSTORE"
+          SDK="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}/build-tools/35.0.0"
+          mkdir -p dist
+          "$SDK/zipalign" -f -p 4 source/app/build/outputs/apk/release/app-release-unsigned.apk "$RUNNER_TEMP/rpm-aligned.apk"
+          "$SDK/apksigner" sign --ks "$KEYSTORE" --ks-key-alias "$RPM_KEY_ALIAS" --ks-pass env:RPM_KEYSTORE_PASSWORD --key-pass env:RPM_KEY_PASSWORD --out "dist/RPM-Area-v${VERSION}-release.apk" "$RUNNER_TEMP/rpm-aligned.apk"
+          "$SDK/apksigner" verify --verbose --print-certs "dist/RPM-Area-v${VERSION}-release.apk"
+          "$SDK/zipalign" -c -p 4 "dist/RPM-Area-v${VERSION}-release.apk"
+          rm -f dist/*.idsig
+          (cd dist && sha256sum *.apk > SHA256SUMS.txt)
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: RPM-Area-v${{ steps.version.outputs.version }}-release
+          path: dist/
+          if-no-files-found: error
+          retention-days: 14
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.version.outputs.tag }}
+          VERSION: ${{ steps.version.outputs.version }}
+          VERSION_CODE: ${{ steps.version.outputs.code }}
+          SOURCE_ZIP: ${{ steps.source.outputs.zip }}
+        run: |
+          gh release create "$TAG" dist/*.apk dist/SHA256SUMS.txt --target "$GITHUB_SHA" --title "RPM Area $VERSION" --notes "Signed Android release APK. Version code: $VERSION_CODE. Package: com.rpmarea.monitor. Source: $SOURCE_ZIP."
